@@ -1,18 +1,17 @@
-import 'dotenv/config';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
-import mysql from 'mysql2/promise';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { Prisma, PrismaClient, SlotStatus, UserRole, IotSensorType, BookingStatus, PaymentStatus } from '@prisma/client';
 import { z } from 'zod';
 
+if (!process.env.VERCEL) require('dotenv').config();
+
 const app = express();
 const db = new PrismaClient();
-const mysqlPool = mysql.createPool({ host: process.env.DB_HOST || '127.0.0.1', port: Number(process.env.DB_PORT || 3306), user: process.env.DB_USER, password: process.env.DB_PASSWORD, database: process.env.DB_NAME, waitForConnections: true, connectionLimit: 10, queueLimit: 0 });
 const secret = process.env.JWT_SECRET;
 const PROTOTYPE_FACILITY_ID = 'demo-grand-central';
 const paymentHoldMinutes = Math.min(60, Math.max(1, Number(process.env.PAYMENT_HOLD_MINUTES || 10)));
@@ -20,11 +19,16 @@ const cancellationCutoffMinutes = Math.min(1440, Math.max(0, Number(process.env.
 const PAYMENT_HOLD_MS = paymentHoldMinutes * 60_000;
 const CANCELLATION_CUTOFF_MS = cancellationCutoffMinutes * 60_000;
 if (!secret || secret.length < 32) throw new Error('Set JWT_SECRET to a random value of at least 32 characters');
+// Vercel overwrites X-Forwarded-For with the public client IP before forwarding.
+if (process.env.VERCEL) app.set('trust proxy', true);
 app.use(helmet());
 app.use(cors({ origin: process.env.FRONTEND_ORIGIN || 'http://localhost:5173' }));
 app.use(express.json({ limit: '32kb' }));
-app.use('/api/auth', rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false }));
-app.use('/api/admin/login', rateLimit({ windowMs: 15 * 60_000, limit: 15, standardHeaders: true, legacyHeaders: false }));
+const jsonRateLimitHandler = (_req: express.Request, res: express.Response) => {
+  res.status(429).json({ error: 'Too many requests. Please try again later.' });
+};
+app.use('/api/auth', rateLimit({ windowMs: 15 * 60_000, limit: 30, standardHeaders: true, legacyHeaders: false, handler: jsonRateLimitHandler }));
+app.use('/api/admin/login', rateLimit({ windowMs: 15 * 60_000, limit: 15, standardHeaders: true, legacyHeaders: false, handler: jsonRateLimitHandler }));
 
 type AuthRequest = express.Request & { user?: { id: string; role: UserRole } };
 const auth = (req: AuthRequest, res: express.Response, next: express.NextFunction) => {
@@ -70,8 +74,12 @@ function razorpayKeys() {
 }
 function basicAuth(keyId: string, keySecret: string) { return `Basic ${Buffer.from(`${keyId}:${keySecret}`).toString('base64')}`; }
 
+app.get('/api', (_req, res) => res.json({ service: 'smartpark-api', health: '/api/health' }));
 app.get('/api/health', async (_req, res) => {
-  try { const [rows] = await mysqlPool.query('SELECT 1 AS db'); res.json({ ok: true, database: 'connected', service: 'smartpark-api', probe: rows }); }
+  try {
+    const rows = await db.$queryRaw<Array<{ db: bigint | number }>>(Prisma.sql`SELECT 1 AS db`);
+    res.json({ ok: true, database: 'connected', service: 'smartpark-api', probe: rows.map(row => ({ db: Number(row.db) })) });
+  }
   catch { res.status(503).json({ ok: false, database: 'disconnected', service: 'smartpark-api' }); }
 });
 app.post('/api/auth/register', async (req, res, next) => {
@@ -132,7 +140,10 @@ app.get('/api/booking/slots', async (req, res, next) => {
 });
 
 app.get('/api/bookings', auth, async (req: AuthRequest, res, next) => {
-  try { res.json(await db.booking.findMany({ where: req.user!.role === UserRole.ADMIN ? {} : { userId: req.user!.id }, include: includeBooking, orderBy: { createdAt: 'desc' } })); }
+  try {
+    await releaseExpiredReservations();
+    res.json(await db.booking.findMany({ where: req.user!.role === UserRole.ADMIN ? {} : { userId: req.user!.id }, include: includeBooking, orderBy: { createdAt: 'desc' } }));
+  }
   catch (error) { next(error); }
 });
 app.post('/api/bookings', auth, async (req: AuthRequest, res, next) => {
@@ -302,19 +313,31 @@ app.post('/api/iot/readings', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 app.get('/api/admin/bookings', auth, admin, async (_req, res, next) => {
-  try { res.json(await db.booking.findMany({ include: includeBooking, orderBy: { createdAt: 'desc' } })); }
+  try {
+    await releaseExpiredReservations();
+    res.json(await db.booking.findMany({ include: includeBooking, orderBy: { createdAt: 'desc' } }));
+  }
   catch (error) { next(error); }
 });
 app.get('/api/admin/devices', auth, admin, async (_req, res, next) => {
   try { res.json(await db.iotDevice.findMany({ include: { slot: { include: { facility: true } } } })); }
   catch (error) { next(error); }
 });
+app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
 app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   if (error instanceof z.ZodError) return res.status(400).json({ error: 'Invalid request', details: error.flatten() });
+  if (error && typeof error === 'object' && 'type' in error) {
+    const parserError = error as { type?: unknown };
+    if (parserError.type === 'entity.parse.failed') return res.status(400).json({ error: 'Request body must contain valid JSON.' });
+    if (parserError.type === 'entity.too.large') return res.status(413).json({ error: 'Request body is too large.' });
+  }
   if (error instanceof Prisma.PrismaClientKnownRequestError) {
     if (error.code === 'P2002') return res.status(409).json({ error: 'A record with that value already exists.' });
     if (error.code === 'P2034') return res.status(409).json({ error: 'Another booking was completed at the same time. Refresh slots and retry.' });
+    if (error.code === 'P2003') return res.status(409).json({ error: 'The request conflicts with related database records.' });
+    if (error.code === 'P2025') return res.status(404).json({ error: 'The requested record was not found or is no longer available.' });
   }
+  if (error instanceof Prisma.PrismaClientInitializationError) return res.status(503).json({ error: 'Database is temporarily unavailable.' });
   console.error(error);
   res.status(500).json({ error: 'Internal server error.' });
 });

@@ -1,0 +1,171 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+enum SlotStatus {
+  AVAILABLE
+  OCCUPIED
+  RESERVED
+  OFFLINE
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+}
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum IotSensorType {
+  OCCUPANCY
+  ENTRY
+  EXIT
+}
+
+model User {
+  id            String         @id @default(cuid())
+  name          String
+  email         String         @unique
+  passwordHash  String
+  role          UserRole       @default(USER)
+  createdAt     DateTime       @default(now())
+  vehicles      Vehicle[]
+  bookings      Booking[]
+  notifications Notification[]
+}
+
+model AdminUser {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  createdAt    DateTime @default(now())
+}
+
+model ParkingFacility {
+  id        String        @id @default(cuid())
+  name      String
+  address   String
+  latitude  Float?
+  longitude Float?
+  slots     ParkingSlot[]
+  createdAt DateTime      @default(now())
+
+  @@map("facilities")
+}
+
+model ParkingSlot {
+  id         String          @id @default(cuid())
+  label      String
+  status     SlotStatus      @default(AVAILABLE)
+  hourlyRate Decimal         @db.Decimal(10, 2)
+  facilityId String
+  facility   ParkingFacility @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  bookings   Booking[]
+  device     IotDevice?
+  readings   SensorReading[]
+
+  @@unique([facilityId, label])
+  @@index([status, facilityId])
+}
+
+model Booking {
+  id        String        @id @default(cuid())
+  userId    String
+  slotId    String
+  vehicleId String?
+  startsAt  DateTime
+  endsAt    DateTime
+  status    BookingStatus @default(CONFIRMED)
+  amount    Decimal       @db.Decimal(10, 2)
+  createdAt DateTime      @default(now())
+  user      User          @relation(fields: [userId], references: [id])
+  slot      ParkingSlot   @relation(fields: [slotId], references: [id])
+  vehicle   Vehicle?      @relation(fields: [vehicleId], references: [id])
+  payment   Payment?
+
+  @@index([slotId, startsAt, endsAt, status])
+  @@index([userId, createdAt])
+  @@map("bookings")
+}
+
+model Vehicle {
+  id       String    @id @default(cuid())
+  plate    String    @unique
+  userId   String
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookings Booking[]
+}
+
+model IotDevice {
+  id         String          @id
+  tokenHash  String
+  sensorType IotSensorType   @default(OCCUPANCY)
+  lastSeen   DateTime?
+  slotId     String?         @unique
+  slot       ParkingSlot?    @relation(fields: [slotId], references: [id], onDelete: Cascade)
+  readings   SensorReading[]
+  gateEvents IotGateEvent[]
+}
+
+model SensorReading {
+  id         String      @id @default(cuid())
+  deviceId   String
+  slotId     String
+  distanceCm Float?
+  occupied   Boolean
+  rfid       String?
+  receivedAt DateTime    @default(now())
+  device     IotDevice   @relation(fields: [deviceId], references: [id])
+  slot       ParkingSlot @relation(fields: [slotId], references: [id])
+
+  @@index([slotId, receivedAt])
+}
+
+model IotGateEvent {
+  id            String    @id @default(cuid())
+  deviceId      String
+  vehicleNumber String?
+  receivedAt    DateTime  @default(now())
+  device        IotDevice @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  @@index([deviceId, receivedAt])
+}
+
+model Payment {
+  id                String        @id @default(cuid())
+  bookingId         String        @unique
+  amount            Decimal       @db.Decimal(10, 2)
+  status            PaymentStatus @default(PENDING)
+  providerRef       String?
+  providerPaymentId String?       @unique
+  createdAt         DateTime      @default(now())
+  booking           Booking       @relation(fields: [bookingId], references: [id])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  message   String
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+}

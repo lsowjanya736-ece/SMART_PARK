@@ -4,3 +4,6 @@ frontend/.env.*.local
 **/node_modules/
 frontend/dist/
 backend/dist/
+
+.vercel
+.env*

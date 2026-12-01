@@ -1,4 +1,5 @@
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000/api';
+// Use the local API during Vite development and the same-origin /api rewrite on Vercel.
+const API_BASE = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:4000/api' : '/api');
 
 export class ApiError extends Error {
   constructor(message: string, public readonly status: number) { super(message); }
@@ -45,6 +46,9 @@ export const smartparkApi = {
 };
 
 export function subscribeToIot(onReading: (reading: {slotId:string;status:string}) => void, onGate?: (event: any) => void) {
+  // Vercel functions do not share the backend's in-memory SSE subscriber set.
+  // Production views refresh MySQL-backed status over the public API instead.
+  if (!import.meta.env.DEV) return () => undefined;
   const stream = new EventSource(`${API_BASE}/iot/events`);
   stream.addEventListener('reading', event => {
     try { onReading(JSON.parse((event as MessageEvent).data)); } catch { /* Ignore malformed event payloads. */ }
